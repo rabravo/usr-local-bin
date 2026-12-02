@@ -26,12 +26,13 @@
 #   -h, --help          Show this help message and exit
 #
 # OUTPUT COLUMNS
-#   FILE          Relative file path (truncated with ... if wider than column)
-#   LOCAL PERMS   Permission bits of the local file  (e.g. -rw-r--r--)
-#   LOCAL DATE    Last-modified timestamp of the local file
-#   REMOTE PERMS  Permission bits of the remote file
-#   REMOTE DATE   Last-modified timestamp of the remote file
-#   STATUS        One of: LOCAL NEWER, LOCAL ONLY, REMOTE ONLY
+#   FILE              Relative file path (truncated with ... if wider than column)
+#   LOCAL PERMS       Permission bits of the local file  (e.g. -rw-r--r--)
+#   LOCAL DATE        Last-modified timestamp of the local file
+#   REMOTE PERMS      Permission bits of the remote file
+#   REMOTE DATE       Last-modified timestamp of the remote file
+#   REMOTE op LOCAL   File sizes: e.g. 10KB == 10KB, 2KB > 1KB  (remote op local)
+#   STATUS            One of: LOCAL NEWER, LOCAL ONLY, REMOTE ONLY
 #
 # COLOR CODING
 #   Green   File exists on both sides and local is newer or differs
@@ -88,6 +89,7 @@ NC=$'\033[0m'
 W_FILE=60
 W_PERM=11
 W_DATE=16
+W_SIZE=18
 W_STATUS=13
 
 # ── Temp files ────────────────────────────────────────────────
@@ -139,12 +141,18 @@ while IFS= read -r file; do
         ts=$(stat -f "%m"                     "$full" 2>/dev/null || echo 0)
         perm=$(stat -f "%Sp"                  "$full" 2>/dev/null || echo '---')
         date_str=$(stat -f "%Sm" -t "%Y-%m-%d %H:%M" "$full" 2>/dev/null || echo '---')
+        size_bytes=$(stat -f "%z"             "$full" 2>/dev/null || echo 0)
     else
         ts=$(stat -c '%Y' "$full" 2>/dev/null || echo 0)
         perm=$(stat -c '%A' "$full" 2>/dev/null || echo '---')
         date_str=$(date -d "@$ts" '+%Y-%m-%d %H:%M' 2>/dev/null || echo '---')
+        size_bytes=$(stat -c '%s' "$full" 2>/dev/null || echo 0)
     fi
-    printf "%s|%s|%s|%s\n" "$file" "$ts" "$perm" "$date_str"
+    if   (( size_bytes >= 1048576 )); then size_hr=$(printf "%.1fMB" "$(echo "scale=1; $size_bytes/1048576" | bc)")
+    elif (( size_bytes >= 1024 ));    then size_hr=$(printf "%.1fKB" "$(echo "scale=1; $size_bytes/1024"    | bc)")
+    else                                   size_hr=$(printf "%dB"    "$size_bytes")
+    fi
+    printf "%s|%s|%s|%s|%s|%s\n" "$file" "$ts" "$perm" "$date_str" "$size_bytes" "$size_hr"
 done > "$LOCAL_STATS_TMP"
 printf "${GREEN}done${NC}\n"
 
@@ -160,9 +168,14 @@ while IFS= read -r f; do
         ts=\$(stat -c '%Y' "\$full" 2>/dev/null || echo 0)
         perm=\$(stat -c '%A' "\$full" 2>/dev/null || echo '---')
         date_str=\$(date -d "@\$ts" '+%Y-%m-%d %H:%M' 2>/dev/null || echo '---')
-        printf '%s|%s|%s|%s\n' "\$f" "\$ts" "\$perm" "\$date_str"
+        size_bytes=\$(stat -c '%s' "\$full" 2>/dev/null || echo 0)
+        if   (( size_bytes >= 1048576 )); then size_hr=\$(printf "%.1fMB" "\$(echo "scale=1; \$size_bytes/1048576" | bc)")
+        elif (( size_bytes >= 1024 ));    then size_hr=\$(printf "%.1fKB" "\$(echo "scale=1; \$size_bytes/1024"    | bc)")
+        else                                   size_hr=\$(printf "%dB"    "\$size_bytes")
+        fi
+        printf '%s|%s|%s|%s|%s|%s\n' "\$f" "\$ts" "\$perm" "\$date_str" "\$size_bytes" "\$size_hr"
     else
-        printf '%s|0|---|---\n' "\$f"
+        printf '%s|0|---|---|0|---\n' "\$f"
     fi
 done << 'FILELIST'
 ${NEEDS_REMOTE}
@@ -173,28 +186,39 @@ fi
 
 # ── Step 5: Join and build final merge table ──────────────────
 awk -v lstats="$LOCAL_STATS_TMP" -v rstats="$REMOTE_STATS_TMP" '
-FILENAME == lstats { split($0,a,"|"); lperm[a[1]]=a[3]; ldate[a[1]]=a[4]; next }
-FILENAME == rstats { split($0,a,"|"); rperm[a[1]]=a[3]; rdate[a[1]]=a[4]; next }
+FILENAME == lstats { split($0,a,"|"); lperm[a[1]]=a[3]; ldate[a[1]]=a[4]; lbytes[a[1]]=a[5]; lhr[a[1]]=a[6]; next }
+FILENAME == rstats { split($0,a,"|"); rperm[a[1]]=a[3]; rdate[a[1]]=a[4]; rbytes[a[1]]=a[5]; rhr[a[1]]=a[6]; next }
 {
     split($0,a,"\t"); tag=a[1]; file=a[2]
-    if      (tag == "LOCONLY") printf "%s\t%s\t%s\t%s\t---\t---\n",         tag, file, lperm[file], ldate[file]
-    else if (tag == "REMONLY") printf "%s\t%s\t---\t---\t%s\t%s\n",         tag, file, rperm[file], rdate[file]
-    else                       printf "%s\t%s\t%s\t%s\t%s\t%s\n",           tag, file, lperm[file], ldate[file], rperm[file], rdate[file]
+    if (tag == "LOCONLY") {
+        sizecol = "--- ? " lhr[file]
+        printf "%s\t%s\t%s\t%s\t---\t---\t%s\n", tag, file, lperm[file], ldate[file], sizecol
+    } else if (tag == "REMONLY") {
+        sizecol = rhr[file] " ? ---"
+        printf "%s\t%s\t---\t---\t%s\t%s\t%s\n", tag, file, rperm[file], rdate[file], sizecol
+    } else {
+        rb = rbytes[file]+0; lb = lbytes[file]+0
+        if      (rb > lb) op = ">"
+        else if (lb > rb) op = "<"
+        else              op = "=="
+        sizecol = rhr[file] " " op " " lhr[file]
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", tag, file, lperm[file], ldate[file], rperm[file], rdate[file], sizecol
+    }
 }
 ' "$LOCAL_STATS_TMP" "$REMOTE_STATS_TMP" "$PARSED_TMP" > "$MERGE_TMP"
 
 # ── Table header ──────────────────────────────────────────────
-SEP_LEN=$(( W_FILE + W_PERM*2 + W_DATE*2 + W_STATUS + 14 ))
+SEP_LEN=$(( W_FILE + W_PERM*2 + W_DATE*2 + W_SIZE + W_STATUS + 16 ))
 echo ""
 printf "  ${BOLD}Local ${NC} : %s\n" "$LOCAL_DIR"
 printf "  ${BOLD}Remote${NC} : %s@%s:%s\n" "$REMOTE_USER" "$REMOTE_HOST" "$REMOTE_DIR"
 echo ""
-printf "${BOLD}%-${W_FILE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_STATUS}s${NC}\n" \
-    "FILE" "LOCAL PERMS" "LOCAL DATE" "REMOTE PERMS" "REMOTE DATE" "STATUS"
+printf "${BOLD}%-${W_FILE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_SIZE}s  %-${W_STATUS}s${NC}\n" \
+    "FILE" "LOCAL PERMS" "LOCAL DATE" "REMOTE PERMS" "REMOTE DATE" "REMOTE op LOCAL" "STATUS"
 printf '%*s\n' "$SEP_LEN" '' | tr ' ' '─'
 
 # ── Render rows ───────────────────────────────────────────────
-while IFS=$'\t' read -r tag file lperm ldate rperm rdate; do
+while IFS=$'\t' read -r tag file lperm ldate rperm rdate sizecol; do
     case "$tag" in
         GREEN)   color="$GREEN";  status="LOCAL NEWER" ;;
         LOCONLY) color="$YELLOW"; status="LOCAL ONLY"  ;;
@@ -207,13 +231,13 @@ while IFS=$'\t' read -r tag file lperm ldate rperm rdate; do
         disp="...${file: -$((W_FILE - 3))}"
     fi
 
-    printf "${color}%-${W_FILE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_STATUS}s${NC}\n" \
-        "$disp" "$lperm" "$ldate" "$rperm" "$rdate" "$status"
+    printf "${color}%-${W_FILE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_SIZE}s  %-${W_STATUS}s${NC}\n" \
+        "$disp" "$lperm" "$ldate" "$rperm" "$rdate" "$sizecol" "$status"
 done < "$MERGE_TMP"
 
 printf '%*s\n' "$SEP_LEN" '' | tr ' ' '─'
 
-# ── Legend ────────────────────────────────────────────────────
+# ── Legend ─────────────────────────────────────────────────────
 echo ""
 printf "${BOLD}LEGEND${NC}  "
 printf "${GREEN}■ LOCAL NEWER${NC}  "

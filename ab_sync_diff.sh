@@ -8,9 +8,9 @@
 # arguments (or missing any required flag) prints this help and exits.
 #
 # DESCRIPTION
-#   Compares file timestamps and permissions between a local directory and a
-#   remote directory over SSH. Outputs a color-coded table showing which files
-#   are newer locally, newer on the remote, or only present on one side.
+#   Compares file timestamps, permissions, and sizes between a local directory
+#   and a remote directory over SSH. Outputs a color-coded table showing which
+#   files are newer locally, newer on the remote, or only present on one side.
 #   In-sync files are hidden by default to keep output focused on differences.
 #   Automatically detects macOS vs Linux to handle stat command differences.
 #   SSH banner and connection messages are suppressed automatically.
@@ -26,12 +26,13 @@
 #   -h, --help          Show this help message and exit
 #
 # OUTPUT COLUMNS
-#   FILE          Relative file path (truncated with ... if wider than column)
-#   LOCAL PERMS   Permission bits of the local file  (e.g. -rw-r--r--)
-#   LOCAL DATE    Last-modified timestamp of the local file
-#   REMOTE PERMS  Permission bits of the remote file
-#   REMOTE DATE   Last-modified timestamp of the remote file
-#   STATUS        One of: LOCAL NEWER, REMOTE NEWER, LOCAL ONLY, REMOTE ONLY, IN SYNC
+#   FILE              Relative file path (truncated with ... if wider than column)
+#   LOCAL PERMS       Permission bits of the local file  (e.g. -rw-r--r--)
+#   LOCAL DATE        Last-modified timestamp of the local file
+#   REMOTE PERMS      Permission bits of the remote file
+#   REMOTE DATE       Last-modified timestamp of the remote file
+#   REMOTE op LOCAL   File sizes: e.g. 10KB == 10KB, 2KB > 1KB  (remote op local)
+#   STATUS            One of: LOCAL NEWER, REMOTE NEWER, LOCAL ONLY, REMOTE ONLY, IN SYNC
 #
 # COLOR CODING
 #   Green   Local file is newer than the remote copy
@@ -91,12 +92,22 @@ NC=$'\033[0m'
 W_FILE=60
 W_PERM=11
 W_DATE=16
+W_SIZE=18
 W_STATUS=13
 
 LOCAL_TMP=$(mktemp)
 REMOTE_TMP=$(mktemp)
 MERGE_TMP=$(mktemp)
 trap "rm -f '$LOCAL_TMP' '$REMOTE_TMP' '$MERGE_TMP'" EXIT
+
+# ── Helper: human-readable size ───────────────────────────────
+human_size() {
+    local bytes=$1
+    if   (( bytes >= 1048576 )); then printf "%.1fMB" "$(echo "scale=1; $bytes/1048576" | bc)"
+    elif (( bytes >= 1024 ));    then printf "%.1fKB" "$(echo "scale=1; $bytes/1024"    | bc)"
+    else                              printf "%dB"    "$bytes"
+    fi
+}
 
 # ── Gather local files ────────────────────────────────────────
 printf "  Gathering local files...  "
@@ -106,24 +117,36 @@ find "$LOCAL_DIR" -type d -name envs -prune -o -type f -print | while IFS= read 
         ts=$(stat -f "%m" "$f")
         perm=$(stat -f "%Sp" "$f")
         date_str=$(stat -f "%Sm" -t "%Y-%m-%d %H:%M" "$f")
+        size_bytes=$(stat -f "%z" "$f")
     else
         ts=$(stat -c '%Y' "$f")
         perm=$(stat -c '%A' "$f")
         date_str=$(date -d "@$ts" '+%Y-%m-%d %H:%M')
+        size_bytes=$(stat -c '%s' "$f")
     fi
-    printf "%s|%s|%s|%s\n" "$rel" "$ts" "$perm" "$date_str"
+    size_hr=$(human_size "$size_bytes")
+    printf "%s|%s|%s|%s|%s|%s\n" "$rel" "$ts" "$perm" "$date_str" "$size_bytes" "$size_hr"
 done | sort > "$LOCAL_TMP"
 printf "${GREEN}%d files${NC}\n" "$(wc -l < "$LOCAL_TMP" | tr -d ' ')"
 
 # ── Gather remote files via SSH ───────────────────────────────
 printf "  Gathering remote files... "
-ssh "${REMOTE_USER}@${REMOTE_HOST}" bash -s 2>/dev/null << REMOTE_SCRIPT > "$REMOTE_TMP"
+ssh "${REMOTE_USER}@${REMOTE_HOST}" bash << REMOTE_SCRIPT 2>/dev/null > "$REMOTE_TMP"
+human_size() {
+    local bytes=\$1
+    if   (( bytes >= 1048576 )); then printf "%.1fMB" "\$(echo "scale=1; \$bytes/1048576" | bc)"
+    elif (( bytes >= 1024 ));    then printf "%.1fKB" "\$(echo "scale=1; \$bytes/1024"    | bc)"
+    else                              printf "%dB"    "\$bytes"
+    fi
+}
 find "${REMOTE_DIR}" -type d -name envs -prune -o -type f -print 2>/dev/null | while IFS= read -r f; do
     rel="\${f#${REMOTE_DIR}/}"
     ts=\$(stat -c '%Y' "\$f" 2>/dev/null || echo 0)
     perm=\$(stat -c '%A' "\$f" 2>/dev/null || echo '----------')
     date_str=\$(date -d "@\$ts" '+%Y-%m-%d %H:%M' 2>/dev/null || echo 'unknown')
-    printf "%s|%s|%s|%s\n" "\$rel" "\$ts" "\$perm" "\$date_str"
+    size_bytes=\$(stat -c '%s' "\$f" 2>/dev/null || echo 0)
+    size_hr=\$(human_size "\$size_bytes")
+    printf "%s|%s|%s|%s|%s|%s\n" "\$rel" "\$ts" "\$perm" "\$date_str" "\$size_bytes" "\$size_hr"
 done | sort
 REMOTE_SCRIPT
 printf "${GREEN}%d files${NC}\n" "$(wc -l < "$REMOTE_TMP" | tr -d ' ')"
@@ -131,25 +154,32 @@ printf "${GREEN}%d files${NC}\n" "$(wc -l < "$REMOTE_TMP" | tr -d ' ')"
 # ── Merge local + remote, tag each row ───────────────────────
 awk -F'|' '
 NR == FNR {
-    lts[$1] = $2; lperm[$1] = $3; ldate[$1] = $4
+    lts[$1] = $2; lperm[$1] = $3; ldate[$1] = $4; lbytes[$1] = $5; lhr[$1] = $6
     next
 }
 {
-    file = $1; rts = $2; rperm = $3; rdate = $4
+    file = $1; rts = $2; rperm = $3; rdate = $4; rbytes = $5; rhr = $6
     seen[file] = 1
     if (file in lts) {
         if      (lts[file]+0 > rts+0) tag = "GREEN"
         else if (rts+0 > lts[file]+0) tag = "RED"
         else                           tag = "DIM"
-        printf "%s\t%s\t%s\t%s\t%s\t%s\n", tag, file, lperm[file], ldate[file], rperm, rdate
+        if      (rbytes+0 > lbytes[file]+0) sizeop = ">"
+        else if (lbytes[file]+0 > rbytes+0) sizeop = "<"
+        else                                sizeop = "=="
+        sizecol = rhr " " sizeop " " lhr[file]
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", tag, file, lperm[file], ldate[file], rperm, rdate, sizecol, ""
     } else {
-        printf "REMONLY\t%s\t---\t---\t%s\t%s\n", file, rperm, rdate
+        sizecol = rhr " ? ---"
+        printf "REMONLY\t%s\t---\t---\t%s\t%s\t%s\t\n", file, rperm, rdate, sizecol
     }
 }
 END {
     for (f in lts)
-        if (!(f in seen))
-            printf "LOCONLY\t%s\t%s\t%s\t---\t---\n", f, lperm[f], ldate[f]
+        if (!(f in seen)) {
+            sizecol = "--- ? " lhr[f]
+            printf "LOCONLY\t%s\t%s\t%s\t---\t---\t%s\t\n", f, lperm[f], ldate[f], sizecol
+        }
 }
 ' "$LOCAL_TMP" "$REMOTE_TMP" | sort -t$'\t' -k2 > "$MERGE_TMP"
 
@@ -159,14 +189,14 @@ printf "  ${BOLD}Local ${NC} : %s\n" "$LOCAL_DIR"
 printf "  ${BOLD}Remote${NC} : %s@%s:%s\n" "$REMOTE_USER" "$REMOTE_HOST" "$REMOTE_DIR"
 
 # ── Table header ──────────────────────────────────────────────
-SEP_LEN=$(( W_FILE + W_PERM*2 + W_DATE*2 + W_STATUS + 14 ))
+SEP_LEN=$(( W_FILE + W_PERM*2 + W_DATE*2 + W_SIZE + W_STATUS + 16 ))
 echo ""
-printf "${BOLD}%-${W_FILE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_STATUS}s${NC}\n" \
-    "FILE" "LOCAL PERMS" "LOCAL DATE" "REMOTE PERMS" "REMOTE DATE" "STATUS"
+printf "${BOLD}%-${W_FILE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_SIZE}s  %-${W_STATUS}s${NC}\n" \
+    "FILE" "LOCAL PERMS" "LOCAL DATE" "REMOTE PERMS" "REMOTE DATE" "REMOTE op LOCAL" "STATUS"
 printf '%*s\n' "$SEP_LEN" '' | tr ' ' '─'
 
 # ── Render rows ───────────────────────────────────────────────
-while IFS=$'\t' read -r tag file lperm ldate rperm rdate; do
+while IFS=$'\t' read -r tag file lperm ldate rperm rdate sizecol _; do
     case "$tag" in
         GREEN)   color="$GREEN";  status="LOCAL NEWER"  ;;
         RED)     color="$RED";    status="REMOTE NEWER" ;;
@@ -183,8 +213,8 @@ while IFS=$'\t' read -r tag file lperm ldate rperm rdate; do
         disp="...${file: -$((W_FILE - 3))}"
     fi
 
-    printf "${color}%-${W_FILE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_STATUS}s${NC}\n" \
-        "$disp" "$lperm" "$ldate" "$rperm" "$rdate" "$status"
+    printf "${color}%-${W_FILE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_PERM}s  %-${W_DATE}s  %-${W_SIZE}s  %-${W_STATUS}s${NC}\n" \
+        "$disp" "$lperm" "$ldate" "$rperm" "$rdate" "$sizecol" "$status"
 done < "$MERGE_TMP"
 
 printf '%*s\n' "$SEP_LEN" '' | tr ' ' '─'
